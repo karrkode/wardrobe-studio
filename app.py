@@ -10,6 +10,7 @@ from seed import initial, CATS
 from photo_service import retrieve, store
 from release import logger, backup_on_upgrade
 from credentials import startup_key, read_keychain, key_status, verify_key
+from availability import check as check_stock
 from rotation import price_limits, rotation_status, within_limit, in_rotation, change_rotation, update_retailer_product, same_archived_product
 ROOT=Path(__file__).resolve().parent
 DATA=Path(os.getenv('WARDROBE_DATA', str(Path.home()/ 'Library/Application Support/Wardrobe Studio')))
@@ -40,6 +41,30 @@ def browser_page(url):
    page.goto(url,wait_until='domcontentloaded',timeout=15000); page.wait_for_timeout(1000)
    return page.content()[:2_000_000],page.url
   finally: browser.close()
+def retailer_stock(p):
+ status,evidence=check_stock(p,fetch_photo_url,browser_page)
+ return {'availability':status,'stockStatus':status,'stockEvidence':evidence,'stockChecked':now()}
+
+def refresh_stock(ids=None, limit=24):
+ from concurrent.futures import ThreadPoolExecutor
+ s=load()
+ targets=[p for p in s['products'] if p.get('url') and allowed(p,s) and p['category']!='Pants' and rotation_status(p)!='removed' and (ids is None or p['id'] in ids)]
+ targets=sorted(targets,key=lambda p:p.get('stockChecked',''))[:limit]
+ with ThreadPoolExecutor(max_workers=3) as pool: results=list(pool.map(retailer_stock,targets))
+ sold=unknown=0
+ with LOCK:
+  s=load()
+  for original,result in zip(targets,results):
+   p=next((q for q in s['products'] if q['id']==original['id']),None)
+   if not p or rotation_status(p)=='removed' or any(p.get(k)!=original.get(k) for k in ('url','name','color','brand')): continue
+   before=p.get('availability'); update_retailer_product(p,result)
+   if result['availability']=='out of stock': sold+=1
+   elif result['availability']=='unknown': unknown+=1
+   if p.get('availability')!=before: s['history'].insert(0,{'at':now(),'product':p['name'],'field':'availability','before':before,'after':p.get('availability')})
+   if not in_rotation(p,s['settings']): s['draft']={k:v for k,v in s['draft'].items() if v!=p['id']}
+  s['history']=s['history'][:250]; save(s)
+ return {'state':s,'attempted':len(targets),'soldOut':sold,'unknown':unknown}
+
 def refresh_photo(p):
  photos=retrieve(p,PHOTO_DIR,fetch_photo_url,Meta,browser_page,lambda msg,err:LOG.warning('%s %s product=%s',msg,err,p['id']))
  if not photos: LOG.warning('No matched retailer images product=%s',p['id'])
@@ -173,7 +198,7 @@ def discovery(body,monitor=False):
  def norm(u):
   p=urlparse(u); return (p.netloc.lower().removeprefix('www.'),p.path.rstrip('/'))
  seen_sources={norm(u) for u in sources if valid_url(u)}
- updates=[]; new=0; skipped=0
+ updates=[]; new=0; skipped=0; checked_ids=set()
  # Do not promote a model-invented product link: require exact source path.
  for p in obj.get('products',[])[:30]:
   if not isinstance(p,dict) or not valid_url(p.get('url','')) or norm(p['url']) not in seen_sources or p.get('category') not in CATS or p.get('category')=='Pants' or not allowed(p,s): skipped+=1; continue
@@ -182,6 +207,11 @@ def discovery(body,monitor=False):
   if existing and rotation_status(existing)=='removed': skipped+=1; continue
   p={k:p.get(k,'') for k in ('brand','name','category','color','hex','material','url','image','price','availability','statement','note')}; p['id']=existing['id'] if existing else uuid.uuid4().hex[:12]; p['origin']='web search';p['checked']=now(); p['image']=p['image'] if valid_url(p['image']) else ''; p['price']=p['price'] if isinstance(p['price'],(int,float)) and 0<=p['price']<1e7 else None; p['availability']=p['availability'] if p['availability'] in ['in stock','out of stock','preorder'] else 'unknown'
   if not existing and not within_limit(p,s['settings']): skipped+=1; continue
+  stock=retailer_stock(p); checked_ids.add(p['id'])
+  if stock['availability']=='unknown':
+   p.update({k:v for k,v in stock.items() if k!='availability'})
+   if p['availability']!='out of stock': p['availability']='unknown'
+  else: p.update(stock)
   if p['availability']=='out of stock': p['rotationStatus']='sold out'
   if existing:
    for k in ('price','availability'):
@@ -201,6 +231,10 @@ def discovery(body,monitor=False):
    if not valid_url(b.get('url','')) or norm(b['url']) not in seen_sources: continue
    latest['brands'].append({'name':str(b['name'])[:100],'roles':[c for c in b.get('roles',[]) if c in CATS and c!='Pants'],'approved':False,'blackOwned':bool(b.get('blackOwned')),'note':str(b.get('note',''))[:300],'url':b['url']})
   latest['lastMonitor' if monitor else 'lastDiscovery']=now(); save(latest)
+ if not monitor:
+  # Recheck a bounded batch of existing active pieces not just checked during discovery.
+  ids=[p['id'] for p in latest['products'] if rotation_status(p)=='active' and p['id'] not in checked_ids]
+  if ids: latest=refresh_stock(ids,24)['state']
  return {'new':new,'changes':len(updates),'skipped':skipped,'state':latest}
 
 def render_model(body):
@@ -306,6 +340,11 @@ class Handler(BaseHTTPRequestHandler):
      photos=[photo]+[q for q in p.get('photos',[]) if q['original']!=photo['original']]
      p['photos']=photos[:5]; p['photoStatus']='user supplied'; p['photoChecked']=now(); save(s)
     return self.send(200,{'state':s,'updated':1})
+   if path=='/api/stock':
+    if not JOB.acquire(False): raise ValueError('Another research or render job is running.')
+    try: result=refresh_stock(b.get('ids'))
+    finally: JOB.release()
+    return self.send(200,result)
    if path=='/api/photos':
     if not JOB.acquire(False): raise ValueError('Another research or render job is running.')
     try:
