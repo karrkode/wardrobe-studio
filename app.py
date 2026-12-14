@@ -335,13 +335,15 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__=='__main__':
  parser=argparse.ArgumentParser(); parser.add_argument('--port',type=int,default=8766); parser.add_argument('--no-browser',action='store_true'); args=parser.parse_args(); PORT=args.port
+ API_KEY,KEY_SOURCE,KEY_MESSAGE=startup_key()
+ if not API_KEY:
+  print('Wardrobe Studio did not start: no OpenAI API key found. '+KEY_MESSAGE,file=sys.stderr); sys.exit(1)
  try: server=ThreadingHTTPServer(('127.0.0.1',PORT),Handler)
  except OSError: print(f'Wardrobe Studio may already be running on port {PORT}.'); sys.exit(1)
  try:
   backup=backup_on_upgrade(DATA,VERSION)
   if backup: print('Upgrade backup:',backup,flush=True)
   if not STATE.exists(): save(initial())
-  API_KEY,KEY_SOURCE,KEY_MESSAGE=startup_key()
  except Exception:
   server.server_close(); raise
  threading.Thread(target=monitor_loop,daemon=True).start(); print(f'Wardrobe Studio: http://127.0.0.1:{PORT}\nData: {DATA}\nPress Control-C to stop.',flush=True)

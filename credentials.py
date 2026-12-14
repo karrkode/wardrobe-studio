@@ -24,7 +24,7 @@ def read_keychain():
 def startup_key():
     key = os.environ.get('OPENAI_API_KEY', '').strip()
     if key:
-        return key, 'Environment', ''
+        return key, ('macOS Keychain' if os.environ.get('WARDROBE_LAUNCH_KEY_SOURCE') == 'macOS Keychain' else 'Environment'), ''
     key, message = read_keychain()
     return key, 'macOS Keychain' if key else '', message
 
