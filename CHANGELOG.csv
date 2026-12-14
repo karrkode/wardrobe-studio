@@ -1,0 +1,9 @@
+Version,Goal ID,Objective,Implementation,Affected files,Verification,Status
+1.0.0,BASE-001,Initial local wardrobe application,Original chat release,app.py; index.html; seed.py,Historical baseline,Released
+1.1.0,IMG-001,Retrieve actual retailer photographs,Match product name and color from structured product metadata; browser fallback; automatically run on discovery,photo_service.py; app.py; requirements.txt,Fixture tests pass; live retailers untested,Implemented locally
+1.1.0,IMG-002,Store five original photos and flat-lay copies,Content-addressed local cache; conservative edge-connected white background removal,photo_service.py,Fixture tests pass,Implemented locally
+1.1.0,IMG-003,Handle missing photos without excluding items,Missing badge; individual gallery; manual upload and refresh; bulk refresh oldest first,index.html; app.py,JS syntax check and local route checks,Implemented locally
+1.1.0,DEV-001,Version and release log,VERSION file; CSV download in footer,VERSION; CHANGELOG.csv; app.py; index.html,Local route checks,Implemented locally
+1.1.0,DEV-002,Preserve wardrobe and cached photos during upgrade,Version-triggered ZIP backup of state and image directories,release.py; app.py,Backup fixture test passes,Implemented locally
+1.1.0,DEV-003,Record diagnostic failures,Rotating local diagnostic log without API credentials,release.py; app.py,Local route checks,Implemented locally
+1.1.0,IMG-004,Find exact product at alternative authorized retailers,Not included in this patch; use manual photo upload or edit retailer link,README.md,Not tested,Deferred

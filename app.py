@@ -7,10 +7,47 @@ from urllib.parse import urlparse, urljoin
 from html.parser import HTMLParser
 from datetime import datetime, timezone
 from seed import initial, CATS
+from photo_service import retrieve, store
+from release import logger, backup_on_upgrade
 ROOT=Path(__file__).resolve().parent
 DATA=Path(os.getenv('WARDROBE_DATA', str(Path.home()/ 'Library/Application Support/Wardrobe Studio')))
 DATA.mkdir(parents=True,exist_ok=True); (DATA/'renders').mkdir(exist_ok=True)
 STATE=DATA/'wardrobe.json'; LOCK=threading.RLock(); JOB=threading.Lock(); TOKEN=secrets.token_urlsafe(32); API_KEY=os.environ.get('OPENAI_API_KEY',''); PORT=8766
+
+VERSION=(ROOT/'VERSION').read_text().strip(); LOG=logger(DATA); PHOTO_DIR=DATA/'photos'
+def fetch_photo_url(url,limit):
+ req=Request(public_url(url),headers={'User-Agent':'WardrobeStudio/1.1 (personal product lookup)','Accept':'*/*'})
+ with build_opener(SafeRedirect()).open(req,timeout=10) as r:
+  body=r.read(limit+1)
+  if len(body)>limit: raise ValueError('Response exceeds limit')
+  return body,r.geturl()
+def browser_page(url):
+ # Optional browser rendering; no bypass of access restrictions or login walls.
+ from playwright.sync_api import sync_playwright
+ public_url(url)
+ with sync_playwright() as pw:
+  browser=pw.chromium.launch(headless=True)
+  try:
+   context=browser.new_context(service_workers='block',accept_downloads=False)
+   def route(r):
+    try:
+     if r.request.resource_type in ('image','media','font','websocket'): return r.abort()
+     public_url(r.request.url); r.continue_()
+    except Exception: r.abort()
+   context.route('**/*',route); page=context.new_page()
+   page.goto(url,wait_until='domcontentloaded',timeout=15000); page.wait_for_timeout(1000)
+   return page.content()[:2_000_000],page.url
+  finally: browser.close()
+def refresh_photo(p):
+ photos=retrieve(p,PHOTO_DIR,fetch_photo_url,Meta,browser_page,lambda msg,err:LOG.warning('%s %s product=%s',msg,err,p['id']))
+ if not photos: LOG.warning('No matched retailer images product=%s',p['id'])
+ return photos
+
+def apply_photos(p,photos):
+ # Preserve existing cached photos on a transient failure.
+ if photos: p['photos']=photos; p['photoStatus']='retailer matched'
+ elif not p.get('photos'): p['photoStatus']='missing'
+ p['photoChecked']=now()
 
 def now(): return datetime.now(timezone.utc).isoformat(timespec='seconds')
 def load():
@@ -135,11 +172,13 @@ def discovery(body,monitor=False):
    for k in ('price','availability'):
     if p[k]!=existing.get(k) and p[k] not in (None,'unknown'): updates.append({'at':now(),'product':p['name'],'field':k,'before':existing.get(k),'after':p[k]})
   else: new+=1
+  photos=refresh_photo(p) if not monitor or not existing or not existing.get('photos') else None
   with LOCK:
    latest=load(); old=next((q for q in latest['products'] if q['id']==p['id']),None)
    if not allowed(p,latest): continue
    if old: old.update({k:v for k,v in p.items() if v!=''})
    else: latest['products'].append(p)
+   if photos is not None: apply_photos(old if old else p,photos)
    save(latest)
  with LOCK:
   latest=load(); latest['history']=(updates+latest['history'])[:250]
@@ -170,6 +209,7 @@ def monitor_loop():
    if elapsed<hours or not JOB.acquire(False): continue
    try: discovery({},True)
    except Exception as e:
+    LOG.warning('Monitoring failed type=%s',type(e).__name__)
     with LOCK:
      s=load(); s['lastMonitor']=now(); s['history'].insert(0,{'at':now(),'product':'Monitoring','field':'error','after':str(e)[:300]}); save(s)
    finally: JOB.release()
@@ -184,7 +224,12 @@ class Handler(BaseHTTPRequestHandler):
   if self.headers.get('Host') not in (f'127.0.0.1:{PORT}',f'localhost:{PORT}'): return self.send(403,{'error':'Invalid host'})
   path=urlparse(self.path).path
   if path=='/': return self.send(200,(ROOT/'index.html').read_bytes(),'text/html; charset=utf-8')
-  if path=='/api/state': return self.send(200,{'state':load(),'token':TOKEN,'hasKey':bool(API_KEY)})
+  if path=='/api/state': return self.send(200,{'state':load(),'token':TOKEN,'hasKey':bool(API_KEY),'version':VERSION})
+  if path=='/release-log.csv':
+   return self.send(200,(ROOT/'CHANGELOG.csv').read_bytes(),'text/csv; charset=utf-8')
+  if re.fullmatch(r'/photos/[a-f0-9]{64}(?:-flat)?\.(?:jpg|png|webp)',path):
+   f=PHOTO_DIR/path.rsplit('/',1)[-1]
+   if f.is_file(): return self.send(200,f.read_bytes(),{'jpg':'image/jpeg','png':'image/png','webp':'image/webp'}[f.suffix[1:]])
   if path.startswith('/renders/') and re.fullmatch(r'[a-f0-9]{32}\.png',path.split('/')[-1]):
    f=DATA/'renders'/path.split('/')[-1]
    if f.exists(): return self.send(200,f.read_bytes(),'image/png')
@@ -194,7 +239,7 @@ class Handler(BaseHTTPRequestHandler):
   if self.headers.get('Host') not in (f'127.0.0.1:{PORT}',f'localhost:{PORT}') or self.headers.get('X-Wardrobe-Token')!=TOKEN: return self.send(403,{'error':'Invalid local session'})
   try:
    length=int(self.headers.get('Content-Length','0'))
-   if length>3_000_000: raise ValueError('Request too large')
+   if length>22_000_000: raise ValueError('Request too large')
    b=json.loads(self.rfile.read(length) or b'{}'); path=self.path
    if path=='/api/key': API_KEY=str(b.get('key','')).strip(); return self.send(200,{'hasKey':bool(API_KEY)})
    if path=='/api/state':
@@ -210,39 +255,57 @@ class Handler(BaseHTTPRequestHandler):
      if not allowed(p,s): raise ValueError('Approve this brand/category first.')
      if p.get('url') and not valid_url(p['url']): raise ValueError('Use an HTTPS product link.')
      if p.get('image') and not valid_url(p['image']): raise ValueError('Use an HTTPS image link.')
-     if old: old.update(p)
+     if old:
+      if any(old.get(k)!=p.get(k) for k in ('url','name','brand','color')): p['photos']=[]; p['photoStatus']='missing'
+      old.update(p)
      else: p['id']=uuid.uuid4().hex[:12]; s['products'].append(p)
      save(s)
     return self.send(200,{'state':s})
-   if path=='/api/photos':
-    ids=b.get('ids',[])[:24]; s=load(); results={}
-    from concurrent.futures import ThreadPoolExecutor
-    targets=[p for p in s['products'] if p['id'] in ids and p.get('url')]
-    with ThreadPoolExecutor(max_workers=5) as pool:
-     for p,m in zip(targets,pool.map(lambda q: metadata(q['url']),targets)): results[p['id']]=m
+   if path=='/api/photo-upload':
     with LOCK:
-     s=load()
-     for p in s['products']:
-      m=results.get(p['id'],{})
-      if m:
-       for k in ('price','availability'):
-        if k in m and m[k]!=p.get(k): s['history'].insert(0,{'at':now(),'product':p['name'],'field':k,'before':p.get(k),'after':m[k]})
-       p.update(m); p['checked']=now()
-     save(s)
-    return self.send(200,{'state':s,'updated':sum(bool(m) for m in results.values())})
+     s=load(); p=next((q for q in s['products'] if q['id']==b.get('id')),None)
+     if not p or p['category']=='Pants': raise ValueError('Select a purchasable product')
+     photo=store(base64.b64decode(b['data'],validate=True),'manual upload',PHOTO_DIR)
+     photos=[photo]+[q for q in p.get('photos',[]) if q['original']!=photo['original']]
+     apply_photos(p,photos[:5]); p['photoStatus']='user supplied'; save(s)
+    return self.send(200,{'state':s,'updated':1})
+   if path=='/api/photos':
+    if not JOB.acquire(False): raise ValueError('Another research or render job is running.')
+    try:
+     ids=b.get('ids',[])[:24]; s=load(); results={}
+     from concurrent.futures import ThreadPoolExecutor
+     targets=[p for p in s['products'] if p['id'] in ids and p.get('url') and allowed(p,s)]
+     with ThreadPoolExecutor(max_workers=3) as pool:
+      for p,m in zip(targets,pool.map(refresh_photo,targets)): results[p['id']]=(p,m)
+     with LOCK:
+      s=load()
+      for p in s['products']:
+       if p['id'] in results:
+        original,photos=results[p['id']]
+        if all(p.get(k)==original.get(k) for k in ('url','name','color','brand')): apply_photos(p,photos)
+      save(s)
+     return self.send(200,{'state':s,'updated':sum(bool(m) for _,m in results.values()),'attempted':len(results)})
+    finally: JOB.release()
    if path in ('/api/discover','/api/monitor','/api/render'):
     if not JOB.acquire(False): raise ValueError('Another research or render job is running. Try again after it finishes.')
     try: result=render_model(b) if path=='/api/render' else discovery(b,path=='/api/monitor')
     finally: JOB.release()
     return self.send(200,result)
    return self.send(404,{'error':'Not found'})
-  except Exception as e: return self.send(400,{'error':str(e)[:1000]})
+  except Exception as e:
+   LOG.warning('Request failed path=%s type=%s',urlparse(self.path).path,type(e).__name__)
+   return self.send(400,{'error':str(e)[:1000]})
 
 if __name__=='__main__':
  parser=argparse.ArgumentParser(); parser.add_argument('--port',type=int,default=8766); parser.add_argument('--no-browser',action='store_true'); args=parser.parse_args(); PORT=args.port
- if not STATE.exists(): save(initial())
  try: server=ThreadingHTTPServer(('127.0.0.1',PORT),Handler)
  except OSError: print(f'Wardrobe Studio may already be running on port {PORT}.'); sys.exit(1)
+ try:
+  backup=backup_on_upgrade(DATA,VERSION)
+  if backup: print('Upgrade backup:',backup,flush=True)
+  if not STATE.exists(): save(initial())
+ except Exception:
+  server.server_close(); raise
  threading.Thread(target=monitor_loop,daemon=True).start(); print(f'Wardrobe Studio: http://127.0.0.1:{PORT}\nData: {DATA}\nPress Control-C to stop.',flush=True)
  if not args.no_browser: threading.Timer(.5,lambda:webbrowser.open(f'http://127.0.0.1:{PORT}')).start()
  try: server.serve_forever()
