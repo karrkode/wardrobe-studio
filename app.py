@@ -45,7 +45,10 @@ def refresh_photo(p):
 
 def apply_photos(p,photos):
  # Preserve existing cached photos on a transient failure.
- if photos: p['photos']=photos; p['photoStatus']='retailer matched'
+ if photos:
+  manual=[q for q in p.get('photos',[]) if q.get('source')=='manual upload']
+  combined=manual+[q for q in photos if q.get('original') not in {m.get('original') for m in manual}]
+  p['photos']=combined[:5]; p['photoStatus']='user supplied' if manual else 'retailer matched'
  elif not p.get('photos'): p['photoStatus']='missing'
  p['photoChecked']=now()
 
@@ -267,7 +270,7 @@ class Handler(BaseHTTPRequestHandler):
      if not p or p['category']=='Pants': raise ValueError('Select a purchasable product')
      photo=store(base64.b64decode(b['data'],validate=True),'manual upload',PHOTO_DIR)
      photos=[photo]+[q for q in p.get('photos',[]) if q['original']!=photo['original']]
-     apply_photos(p,photos[:5]); p['photoStatus']='user supplied'; save(s)
+     p['photos']=photos[:5]; p['photoStatus']='user supplied'; p['photoChecked']=now(); save(s)
     return self.send(200,{'state':s,'updated':1})
    if path=='/api/photos':
     if not JOB.acquire(False): raise ValueError('Another research or render job is running.')

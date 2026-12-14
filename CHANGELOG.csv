@@ -7,3 +7,4 @@ Version,Goal ID,Objective,Implementation,Affected files,Verification,Status
 1.1.0,DEV-002,Preserve wardrobe and cached photos during upgrade,Version-triggered ZIP backup of state and image directories,release.py; app.py,Backup fixture test passes,Implemented locally
 1.1.0,DEV-003,Record diagnostic failures,Rotating local diagnostic log without API credentials,release.py; app.py,Local route checks,Implemented locally
 1.1.0,IMG-004,Find exact product at alternative authorized retailers,Not included in this patch; use manual photo upload or edit retailer link,README.md,Not tested,Deferred
+1.1.0,IMG-005,Invite user to supply missing product photos,Direct retailer link and upload action on recommendations catalog builder and lookbook; preserve manual photos on refresh,index.html; app.py; README.md; tests/test_release.py,Local syntax and regression checks; Mac UI acceptance pending,Implemented on feature branch

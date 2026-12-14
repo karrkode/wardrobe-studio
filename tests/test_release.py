@@ -42,4 +42,12 @@ class ReleaseTests(unittest.TestCase):
   with zipfile.ZipFile(a) as z:
    self.assertEqual(z.read('wardrobe.json'),b'{"saved":[1]}'); self.assertEqual(z.read('photos/a.png'),b'a'); self.assertEqual(z.read('renders/b.png'),b'b')
   self.assertIsNone(backup_on_upgrade(self.root,'1.1.0'))
+ def test_manual_photo_preserved_on_refresh(self):
+  import ast
+  source=(Path(__file__).resolve().parents[1]/'app.py').read_text()
+  tree=ast.parse(source); fn=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='apply_photos')
+  scope={'now':lambda:'checked'}; exec(compile(ast.Module(body=[fn],type_ignores=[]),'app.py','exec'),scope)
+  manual={'original':'manual','source':'manual upload'}; retailer={'original':'retailer','source':'https://example.com/photo'}
+  p={'photos':[manual]}; scope['apply_photos'](p,[manual,retailer]); self.assertEqual(p['photos'],[manual,retailer]); self.assertEqual(p['photoStatus'],'user supplied')
+  scope['apply_photos'](p,[]); self.assertEqual(p['photos'],[manual,retailer])
 if __name__=='__main__': unittest.main()
