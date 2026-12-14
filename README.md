@@ -31,3 +31,5 @@ The footer exposes the Excel-compatible `CHANGELOG.csv`. Diagnostics are in `~/L
 
 ### Help complete a missing product photo
 On The edit, Build, Catalog and Lookbook, a missing product photo offers **Find photo on retailer** and **Upload your own pic**. Open the exact item and save an image you have permission to use, then choose a JPEG, PNG or WebP (up to 15 MB, at least 160 × 160 pixels) and click **Save photo**. The upload is the primary image and is kept ahead of automatically retrieved photos on future refreshes (five total). It is labeled user supplied in the Photos dialog; it is not independently verified. The owned pants placeholder is excluded.
+
+A black star (★) next to a brand indicates that it is marked Black-owned in Designers. The marker appears in recommendations, product cards, the builder, Lookbook, photo galleries and Tracking. It updates when you change the designation; it is not an independent ownership certification.
