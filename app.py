@@ -9,11 +9,12 @@ from datetime import datetime, timezone
 from seed import initial, CATS
 from photo_service import retrieve, store
 from release import logger, backup_on_upgrade
+from credentials import startup_key, read_keychain, key_status, verify_key
 from rotation import price_limits, rotation_status, within_limit, in_rotation, change_rotation, update_retailer_product, same_archived_product
 ROOT=Path(__file__).resolve().parent
 DATA=Path(os.getenv('WARDROBE_DATA', str(Path.home()/ 'Library/Application Support/Wardrobe Studio')))
 DATA.mkdir(parents=True,exist_ok=True); (DATA/'renders').mkdir(exist_ok=True)
-STATE=DATA/'wardrobe.json'; LOCK=threading.RLock(); JOB=threading.Lock(); TOKEN=secrets.token_urlsafe(32); API_KEY=os.environ.get('OPENAI_API_KEY',''); PORT=8766
+STATE=DATA/'wardrobe.json'; LOCK=threading.RLock(); JOB=threading.Lock(); TOKEN=secrets.token_urlsafe(32); API_KEY=''; KEY_SOURCE=''; KEY_MESSAGE=''; KEY_VERIFICATION='Not tested'; PORT=8766
 
 VERSION=(ROOT/'VERSION').read_text().strip(); LOG=logger(DATA); PHOTO_DIR=DATA/'photos'
 def fetch_photo_url(url,limit):
@@ -121,6 +122,9 @@ def metadata(url):
   return result
  except Exception: return {}
 
+def credential_status():
+ return key_status(API_KEY,KEY_SOURCE,KEY_MESSAGE,KEY_VERIFICATION)
+
 def api(payload):
  if not API_KEY: raise ValueError('Set an OpenAI API key in Settings first. API usage is billed separately.')
  payload['store']=False
@@ -129,7 +133,7 @@ def api(payload):
   with urlopen(req,timeout=240) as r: return json.load(r)
  except Exception as e:
   if hasattr(e,'read'):
-   try: raise ValueError(json.loads(e.read())['error']['message']) from None
+   try: raise ValueError(str(json.loads(e.read())['error']['message']).replace(API_KEY,'[redacted]')) from None
    except (KeyError, json.JSONDecodeError): pass
   raise ValueError(str(e)) from None
 
@@ -234,7 +238,7 @@ class Handler(BaseHTTPRequestHandler):
   if self.headers.get('Host') not in (f'127.0.0.1:{PORT}',f'localhost:{PORT}'): return self.send(403,{'error':'Invalid host'})
   path=urlparse(self.path).path
   if path=='/': return self.send(200,(ROOT/'index.html').read_bytes(),'text/html; charset=utf-8')
-  if path=='/api/state': return self.send(200,{'state':load(),'token':TOKEN,'hasKey':bool(API_KEY),'version':VERSION})
+  if path=='/api/state': return self.send(200,{'state':load(),'token':TOKEN,**credential_status(),'version':VERSION})
   if path=='/release-log.csv':
    return self.send(200,(ROOT/'CHANGELOG.csv').read_bytes(),'text/csv; charset=utf-8')
   if re.fullmatch(r'/photos/[a-f0-9]{64}(?:-flat)?\.(?:jpg|png|webp)',path):
@@ -245,13 +249,24 @@ class Handler(BaseHTTPRequestHandler):
    if f.exists(): return self.send(200,f.read_bytes(),'image/png')
   return self.send(404,{'error':'Not found'})
  def do_POST(self):
-  global API_KEY
+  global API_KEY, KEY_SOURCE, KEY_MESSAGE, KEY_VERIFICATION
   if self.headers.get('Host') not in (f'127.0.0.1:{PORT}',f'localhost:{PORT}') or self.headers.get('X-Wardrobe-Token')!=TOKEN: return self.send(403,{'error':'Invalid local session'})
   try:
    length=int(self.headers.get('Content-Length','0'))
    if length>22_000_000: raise ValueError('Request too large')
    b=json.loads(self.rfile.read(length) or b'{}'); path=self.path
-   if path=='/api/key': API_KEY=str(b.get('key','')).strip(); return self.send(200,{'hasKey':bool(API_KEY)})
+   if path=='/api/key':
+    op=b.get('operation','session')
+    if op=='reload':
+     key,message=read_keychain()
+     if key: API_KEY=key; KEY_SOURCE='macOS Keychain'; KEY_VERIFICATION='Not tested'
+     KEY_MESSAGE=message
+    elif op=='verify':
+     KEY_VERIFICATION=verify_key(API_KEY)
+    elif op=='session':
+     API_KEY=str(b.get('key','')).strip(); KEY_SOURCE='Session only' if API_KEY else ''; KEY_MESSAGE=''; KEY_VERIFICATION='Not tested'
+    else: raise ValueError('Unknown credential operation')
+    return self.send(200,credential_status())
    if path=='/api/state':
     with LOCK:
      s=load()
@@ -326,6 +341,7 @@ if __name__=='__main__':
   backup=backup_on_upgrade(DATA,VERSION)
   if backup: print('Upgrade backup:',backup,flush=True)
   if not STATE.exists(): save(initial())
+  API_KEY,KEY_SOURCE,KEY_MESSAGE=startup_key()
  except Exception:
   server.server_close(); raise
  threading.Thread(target=monitor_loop,daemon=True).start(); print(f'Wardrobe Studio: http://127.0.0.1:{PORT}\nData: {DATA}\nPress Control-C to stop.',flush=True)
