@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+.env
+.env.*
+data/
+cache/
+photos/
+renders/
+logs/
+backups/
+wardrobe.json
